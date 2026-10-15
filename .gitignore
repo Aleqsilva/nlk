@@ -1,0 +1,18 @@
+# Ambientes virtuais Python
+.venv/
+venv/
+env/
+ENV/
+
+# Arquivos gerados pelo Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Arquivos de ferramentas e testes
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Resultados locais de experimentos
+experimentos.csv
