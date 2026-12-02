@@ -3,14 +3,17 @@ import spacy
 import re
 import csv
 import numpy as np
+import math
+from collections import Counter
 from pathlib import Path
 from sklearn.model_selection import StratifiedGroupKFold, cross_val_score
 from sklearn.linear_model import LogisticRegression
 from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import make_pipeline
 from sklearn.metrics import classification_report, confusion_matrix, f1_score, accuracy_score, cohen_kappa_score
-from funcoes import (
+from funcogies import (
     calcular_zipf_por_nivel,
     contar_pontuacao_por_nivel,
     eh_palavra_canonica,
@@ -95,36 +98,152 @@ for nivel, pontuacao in contar_pontuacao_por_nivel(df).items():
 
 
 LIMIAR_RARA = 3.0
-COLUNAS = ["num_palavras", "palavras_por_frase", "tamanho_medio_palavras",
-           "proporcao_canonicas", "silabas_por_palavra", "zipf_medio",
-           "prop_palavras_raras", "zipf_p10", "pontuacao_por_palavra"]
+COLUNAS = [
+    "num_palavras",
+    "palavras_por_frase",
+    "tamanho_medio_palavras",
+    "proporcao_canonicas",
+    "silabas_por_palavra",
+    "zipf_medio",
+    "prop_palavras_raras",
+    "zipf_p10",
+    "prop_palavras_sem_zipf",
+    "pontuacao_por_palavra",
+    "rank_medio",
+    "rank_log_medio",
+    "prop_palavras_sem_rank",
+]
+
+def ajustar_ranks(textos_treino):
+    """Cria ranks lexicais usando somente os textos de treinamento.
+
+    O rank 1 corresponde à palavra mais frequente. Empates são resolvidos
+    alfabeticamente para que o resultado seja determinístico.
+    """
+    frequencias = Counter()
+
+    for texto in textos_treino:
+        frequencias.update(extrair_palavras(texto))
+
+    ordenadas = sorted(
+        frequencias.items(),
+        key=lambda item: (-item[1], item[0]),
+    )
+
+    ranks = {
+        palavra: posicao
+        for posicao, (palavra, _) in enumerate(ordenadas, start=1)
+    }
+
+    return ranks
+
+
+def extrair_features_rank(texto, ranks):
+    """Extrai estatísticas de rank lexical para um texto.
+
+    Palavras ausentes do vocabulário de treino recebem o rank máximo
+    seguinte e são contabilizadas separadamente.
+    """
+    palavras = extrair_palavras(texto)
+
+    if not palavras:
+        return {
+            "rank_medio": 0.0,
+            "rank_log_medio": 0.0,
+            "prop_palavras_sem_rank": 0.0,
+        }
+
+    rank_desconhecido = len(ranks) + 1
+    valores = [ranks.get(p, rank_desconhecido) for p in palavras]
+    palavras_sem_rank = sum(p not in ranks for p in palavras)
+
+    return {
+        "rank_medio": float(sum(valores) / len(valores)),
+        "rank_log_medio": sum(
+            math.log1p(r) for r in valores
+        ) / len(valores),
+        "prop_palavras_sem_rank": palavras_sem_rank / len(palavras),
+    }
 
 def extrair_features(texto):
     palavras = extrair_palavras(texto)
     n = len(palavras)
+
     if n == 0:
         return dict.fromkeys(COLUNAS, 0)
 
-    frases = [f for f in re.split(r"(?<=[.!?])\s+", texto.strip()) if f]
-    zs = np.array([zipf(p) for p in palavras])
-    conhecidas = zs[zs > 0] if (zs > 0).any() else np.array([0.0])
+    frases = [
+        f for f in re.split(r"(?<=[.!?])\s+", texto.strip())
+        if f
+    ]
+
+    # Frequência Zipf de cada palavra
+    zs = np.array([zipf(p) for p in palavras], dtype=float)
+
+    # Consideramos sem frequência os valores iguais a zero
+    conhecidas = zs[zs > 0]
+    desconhecidas = zs[zs <= 0]
+
+    # Características lexicais
+    if len(conhecidas) > 0:
+        zipf_medio = float(conhecidas.mean())
+        zipf_p10 = float(np.percentile(conhecidas, 10))
+
+        prop_raras = float(
+            (conhecidas < LIMIAR_RARA).mean()
+        )
+    else:
+        zipf_medio = 0.0
+        zipf_p10 = 0.0
+        prop_raras = 0.0
+
+    prop_sem_zipf = len(desconhecidas) / n
 
     return {
         "num_palavras": n,
         "palavras_por_frase": n / max(len(frases), 1),
-        "tamanho_medio_palavras": sum(len(p) for p in palavras) / n,
-        "proporcao_canonicas": sum(eh_palavra_canonica(p) for p in palavras) / n,
-        "silabas_por_palavra": sum(len(silabas(p)) for p in palavras) / n,
-        "zipf_medio": float(conhecidas.mean()),
-        "prop_palavras_raras": float((conhecidas < LIMIAR_RARA).mean()),
-        "zipf_p10": float(np.percentile(conhecidas, 10)),
-        "pontuacao_por_palavra": len(re.findall(r"[^\w\s]", texto)) / n,
+        "tamanho_medio_palavras": (
+            sum(len(p) for p in palavras) / n
+        ),
+        "proporcao_canonicas": (
+            sum(eh_palavra_canonica(p) for p in palavras) / n
+        ),
+        "silabas_por_palavra": (
+            sum(len(silabas(p)) for p in palavras) / n
+        ),
+        "zipf_medio": zipf_medio,
+        "prop_palavras_raras": prop_raras,
+        "zipf_p10": zipf_p10,
+        "prop_palavras_sem_zipf": prop_sem_zipf,
+        "pontuacao_por_palavra": (
+            len(re.findall(r"[^\w\s]", texto)) / n
+        ),
     }
 
-X_train = pd.DataFrame([extrair_features(t) for t in train["texto"]])
+
+# O vocabulário é ajustado apenas no treino para evitar vazamento do teste.
+ranks = ajustar_ranks(train["texto"])
+
+X_train = pd.DataFrame(
+    [
+        {
+            **extrair_features(texto),
+            **extrair_features_rank(texto, ranks),
+        }
+        for texto in train["texto"]
+    ]
+)
 y_train = train["nivel"]
 print("Treino: ", X_train.shape, y_train.shape)
-X_test = pd.DataFrame([extrair_features(t) for t in test["texto"]])
+X_test = pd.DataFrame(
+    [
+        {
+            **extrair_features(texto),
+            **extrair_features_rank(texto, ranks),
+        }
+        for texto in test["texto"]
+    ]
+)
 y_test = test["nivel"]
 print("Teste: ", X_test.shape, y_test.shape)
 
@@ -138,11 +257,40 @@ scores = cross_val_score(modelo, X_train, y_train, cv=sgkf,
                          groups=train["arquivo"].values, scoring="f1_macro")
 print(f"F1 macro CV: {scores.mean():.3f} ± {scores.std():.3f}")
 
-for nome, m in [("Baseline", baseline), ("Reg. Logística", modelo)]:
+random_forest = RandomForestClassifier(
+    n_estimators=300,
+    random_state=42,
+    class_weight="balanced",
+    n_jobs=-1,
+)
+random_forest.fit(X_train, y_train)
+
+scores_random_forest = cross_val_score(
+    random_forest,
+    X_train,
+    y_train,
+    cv=sgkf,
+    groups=train["arquivo"].values,
+    scoring="f1_macro",
+)
+print(
+    "F1 macro CV Random Forest: "
+    f"{scores_random_forest.mean():.3f} ± "
+    f"{scores_random_forest.std():.3f}"
+)
+
+modelos = [
+    ("Baseline", baseline),
+    ("Reg. Logística", modelo),
+    ("Random Forest", random_forest),
+]
+
+for nome, m in modelos:
     prev = m.predict(X_test)
     print(f"{nome}: F1 macro = {f1_score(y_test, prev, average='macro'):.3f}")
 
-previsoes = modelo.predict(X_test)
+previsoes = random_forest.predict(X_test)
+print("\nRelatório de classificação - Random Forest")
 print(classification_report(y_test, previsoes, zero_division=0))
 print(confusion_matrix(y_test, previsoes))
 
@@ -168,6 +316,12 @@ def registrar(id_exp, trecho, features, modelo_nome, y_true, y_pred, obs=""):
         w.writerow(linha)
 
 # Para registrar uma execução explicitamente:
-# registrar("E6", "3 frases", ", ".join(X_train.columns),
-#           "LogReg balanced", y_test, previsoes,
-#           "9 features: frase corrigida, Zipf raras/p10, pontuação normalizada")
+registrar(
+    "E12",
+    "3 frases",
+    ", ".join(X_train.columns),
+    "Random Forest balanced",
+    y_test,
+    previsoes,
+    "Random Forest com 300 árvores e features de rank lexical",
+)
